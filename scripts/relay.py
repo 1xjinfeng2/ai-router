@@ -229,12 +229,11 @@ def vote(results, judge_provider, session, max_tokens, timeout=90,
     }, res
 
 
-def organize(results, organizer, session, max_tokens, timeout=90,
-             use_cache=False, meter=True):
-    """Merge sanitized provider outputs into one polished answer.
+def _organize_prompt(results):
+    """Build the organizer prompt shared by buffered and streaming paths.
 
-    Returns (text, meta) where meta is the call_provider dict. On failure
-    returns (None, meta) so the caller can fall back to raw concatenation.
+    Kept in one place so the two code paths cannot drift and silently change
+    what the organizer sees.
     """
     parts = []
     for i, r in enumerate(results, 1):
@@ -243,10 +242,20 @@ def organize(results, organizer, session, max_tokens, timeout=90,
         else:
             parts.append(f"[来源{i} {r['provider']}]\n{r['text']}")
     body = "\n\n".join(parts)
-    prompt = (
+    return (
         "用户请求（已脱敏）：\n" + results[0]["sanitized_prompt"] + "\n\n"
         "各路 AI 回复如下：\n" + body + "\n\n请按规则整理输出最终稿。"
     )
+
+
+def organize(results, organizer, session, max_tokens, timeout=90,
+             use_cache=False, meter=True):
+    """Merge sanitized provider outputs into one polished answer.
+
+    Returns (text, meta) where meta is the call_provider dict. On failure
+    returns (None, meta) so the caller can fall back to raw concatenation.
+    """
+    prompt = _organize_prompt(results)
     res = call_provider(organizer, prompt, ORGANIZE_SYSTEM, max_tokens, timeout,
                         use_cache=use_cache, meter=meter, session_id=session,
                         allow_fallback=True)
@@ -259,6 +268,77 @@ def organize(results, organizer, session, max_tokens, timeout=90,
         sys.stderr.write(f"[relay] organizer '{organizer}' returned empty body; falling back to concat\n")
         return None, res
     return res["text"], res
+
+
+def stream_organize(results, organizer, session, max_tokens, timeout=90,
+                    no_restore=False, out=None, err=None):
+    """Stream the organizer pass live, restoring placeholders chunk by chunk.
+
+    Workers still run buffered because the organizer needs every complete
+    answer; the merge pass is usually the longest single generation, so that
+    is the part worth streaming. Placeholders can be split across SSE chunks,
+    hence StreamRestorer rather than a naive string replace.
+
+    Returns (text, meta). text is None only if no chunk arrived at all (the
+    caller then falls back to the buffered organize()). If the stream breaks
+    after some output was already printed, the partial text is returned with
+    meta["error"] set so the caller does not print a second, complete copy.
+    """
+    out = out or sys.stdout
+    err = err or sys.stderr
+    prompt = _organize_prompt(results)
+    restorer = None if no_restore else privacy.StreamRestorer(session)
+    provider_meta = PROVIDERS.get(organizer, ("", "", "", ""))
+    meta = {"provider": organizer, "model": provider_meta[2],
+            "error": None, "latency_ms": 0}
+    raw_chunks = []
+    shown = []
+    started = time.time()
+
+    def _flush_restorer():
+        if restorer is None:
+            return
+        tail = restorer.flush()
+        if tail:
+            out.write(tail)
+            out.flush()
+            shown.append(tail)
+
+    try:
+        for chunk in stream_text(organizer, prompt, ORGANIZE_SYSTEM, None,
+                                 max_tokens, None, timeout):
+            if not chunk:
+                continue
+            raw_chunks.append(chunk)
+            piece = chunk if restorer is None else restorer.feed(chunk)
+            if piece:
+                out.write(piece)
+                out.flush()
+                shown.append(piece)
+        if not raw_chunks:
+            meta["error"] = "empty body"
+            meta["latency_ms"] = int((time.time() - started) * 1000)
+            err.write(f"[relay] organizer '{organizer}' streamed empty body; "
+                      "falling back to buffered organize\n")
+            return None, meta
+        _flush_restorer()
+    except Exception as e:  # noqa: BLE001
+        meta["error"] = f"{type(e).__name__}: {e}"
+        meta["latency_ms"] = int((time.time() - started) * 1000)
+        try:
+            _flush_restorer()
+        except Exception:  # noqa: BLE001
+            pass
+        if not raw_chunks:
+            err.write(f"[relay] organizer '{organizer}' stream failed: "
+                      f"{meta['error']}; falling back to buffered organize\n")
+            return None, meta
+        err.write(f"[relay] organizer '{organizer}' stream interrupted: "
+                  f"{meta['error']}\n")
+        return "".join(shown), meta
+
+    meta["latency_ms"] = int((time.time() - started) * 1000)
+    return "".join(shown), meta
 
 
 def _rec(provider, model, usage_dict, cache_hit=False, fallback_from=None,
@@ -351,52 +431,49 @@ def main():
     providers = resolve_providers(args)
     sys.stderr.write(f"[relay] fan-out to: {providers}\n")
 
-    # 2b) live streaming mode: only meaningful without an organizer pass, since
-    # the organizer needs the complete worker text before it can merge anything.
-    if args.stream:
-        if not args.no_organize:
-            sys.stderr.write(
-                "[relay] --stream requires --no-organize (the organizer needs the "
-                "full text); falling back to buffered output\n")
-        else:
-            if args.cache:
-                sys.stderr.write("[relay] --cache is ignored while streaming\n")
-            streamed = 0
-            for p in providers:
-                if p not in PROVIDERS:
-                    sys.stderr.write(f"[relay] skip unknown provider '{p}'\n")
-                    continue
-                sys.stderr.write(f"[relay] streaming from {p} ...\n")
-                sys.stdout.write(f"===== {p} =====\n")
-                restorer = None if args.no_restore else privacy.StreamRestorer(session)
-                started = time.time()
-                ok_stream = True
-                try:
-                    for chunk in stream_text(p, sanitized, args.system, None,
-                                             effective_max_tokens(p, args.max_tokens),
-                                             None, args.timeout):
-                        out = chunk if restorer is None else restorer.feed(chunk)
-                        if out:
-                            sys.stdout.write(out)
-                            sys.stdout.flush()
-                except Exception as e:  # noqa: BLE001
-                    ok_stream = False
-                    sys.stderr.write(
-                        f"[relay] {p}: stream error {type(e).__name__}: {e}\n")
-                if ok_stream:
-                    if restorer is not None:
-                        tail = restorer.flush()
-                        if tail:
-                            sys.stdout.write(tail)
-                    streamed += 1
-                sys.stdout.write("\n")
-                sys.stdout.flush()
-                if not args.no_meter:
-                    usage.record(p, PROVIDERS[p][2], session_id=session,
-                                 latency_ms=int((time.time() - started) * 1000),
-                                 error=None if ok_stream else "stream error")
-            sys.stderr.write(f"[relay] done. streamed {streamed}/{len(providers)} provider(s).\n")
-            return
+    # 2b) worker streaming mode: each worker answer prints live. Only valid
+    # with --no-organize; when an organizer is enabled the workers must still
+    # be buffered (it needs their full text), and the organizer pass itself is
+    # streamed after the fan-out below.
+    if args.stream and args.no_organize:
+        if args.cache:
+            sys.stderr.write("[relay] --cache is ignored while streaming\n")
+        streamed = 0
+        for p in providers:
+            if p not in PROVIDERS:
+                sys.stderr.write(f"[relay] skip unknown provider '{p}'\n")
+                continue
+            sys.stderr.write(f"[relay] streaming from {p} ...\n")
+            sys.stdout.write(f"===== {p} =====\n")
+            restorer = None if args.no_restore else privacy.StreamRestorer(session)
+            started = time.time()
+            ok_stream = True
+            try:
+                for chunk in stream_text(p, sanitized, args.system, None,
+                                         effective_max_tokens(p, args.max_tokens),
+                                         None, args.timeout):
+                    out = chunk if restorer is None else restorer.feed(chunk)
+                    if out:
+                        sys.stdout.write(out)
+                        sys.stdout.flush()
+            except Exception as e:  # noqa: BLE001
+                ok_stream = False
+                sys.stderr.write(
+                    f"[relay] {p}: stream error {type(e).__name__}: {e}\n")
+            if ok_stream:
+                if restorer is not None:
+                    tail = restorer.flush()
+                    if tail:
+                        sys.stdout.write(tail)
+                streamed += 1
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            if not args.no_meter:
+                usage.record(p, PROVIDERS[p][2], session_id=session,
+                             latency_ms=int((time.time() - started) * 1000),
+                             error=None if ok_stream else "stream error")
+        sys.stderr.write(f"[relay] done. streamed {streamed}/{len(providers)} provider(s).\n")
+        return
 
     results = []
     run_records = []  # per-call usage collected in-memory for the summary
@@ -431,6 +508,7 @@ def main():
 
     # 3) decide: optional vote -> organizer -> concat
     merged = None
+    streamed_final = False
     if args.vote and len(ok) >= 2:
         sys.stderr.write("[relay] vote: scoring each answer ...\n")
         decided, vote_meta = vote(results, args.organizer, session,
@@ -454,18 +532,40 @@ def main():
     if merged is None and args.no_organize:
         merged = "\n\n".join(f"[{r['provider']}]\n{r['text']}" for r in ok)
     elif merged is None:
-        merged, org = organize(results, args.organizer, session,
-                               max(args.max_tokens, 2048), args.timeout,
-                               use_cache=args.cache, meter=not args.no_meter)
+        if args.stream:
+            if args.cache:
+                sys.stderr.write("[relay] --cache is ignored for the streamed organizer pass\n")
+            sys.stderr.write(f"[relay] streaming organizer ({args.organizer}) ...\n")
+            streamed_text, smeta = stream_organize(
+                results, args.organizer, session, max(args.max_tokens, 2048),
+                args.timeout, no_restore=args.no_restore)
+            if not args.no_meter:
+                # stream_text does not expose token usage, so record the call
+                # (latency/error) with zero tokens rather than dropping it.
+                usage.record(args.organizer, smeta["model"], session_id=session,
+                             latency_ms=smeta["latency_ms"], error=smeta["error"])
+                run_records.append(_rec(smeta["provider"], smeta["model"], None,
+                                        latency_ms=smeta["latency_ms"]))
+            if streamed_text is not None:
+                merged = streamed_text
+                streamed_final = True
+                sys.stdout.write("\n")
+                sys.stdout.flush()
         if merged is None:
-            merged = "\n\n".join(f"[{r['provider']}]\n{r['text']}" for r in ok)
-        elif not args.no_meter:
-            run_records.append(_rec(org["provider"], org["model"], org["usage"],
-                                    fallback_from=org["fallback_from"],
-                                    latency_ms=org["latency_ms"]))
+            merged, org = organize(results, args.organizer, session,
+                                   max(args.max_tokens, 2048), args.timeout,
+                                   use_cache=args.cache, meter=not args.no_meter)
+            if merged is None:
+                merged = "\n\n".join(f"[{r['provider']}]\n{r['text']}" for r in ok)
+            elif not args.no_meter:
+                run_records.append(_rec(org["provider"], org["model"], org["usage"],
+                                        fallback_from=org["fallback_from"],
+                                        latency_ms=org["latency_ms"]))
 
-    # 4) restore for the owner
-    if args.no_restore:
+    # 4) restore for the owner (the streamed organizer already restored live)
+    if streamed_final:
+        final = merged
+    elif args.no_restore:
         final = merged
     else:
         final = privacy.restore(merged, session)
@@ -476,7 +576,8 @@ def main():
     if not args.no_meter and run_records:
         sys.stderr.write(_usage_summary(run_records))
 
-    print(final)
+    if not streamed_final:
+        print(final)
 
 
 if __name__ == "__main__":

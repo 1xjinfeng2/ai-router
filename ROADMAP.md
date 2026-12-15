@@ -40,11 +40,11 @@
 4. ✅ 可选加密：`cryptography` + `AI_ROUTER_VAULT_PASSPHRASE` → PBKDF2(200k)+Fernet，`enc:v1:` 前缀，`--encrypt/--decrypt`；无依赖时优雅降级并明确提示
 
 ### Phase 2 · 质量保障（已完成 ✅）
-5. ✅ 单测：`tests/` 138 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、打包排除与密钥扫描
+5. ✅ 单测：`tests/` 212 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、打包排除与密钥扫描
 6. ✅ GitHub Actions CI：Python 3.10 / 3.13 双版本（runner 固定 `ubuntu-24.04`），编译 + 单测 + `package.py --check-only` + 脱敏冒烟
 
 ### Phase 3 · 体验增强（已完成 ✅）
-7. ✅ 流式输出：`call_model.py --stream`（OpenAI/Anthropic 双 SSE 分支）、`relay.py --stream --no-organize`；`privacy.StreamRestorer` 处理跨 chunk 占位符
+7. ✅ 流式输出：`call_model.py --stream`（OpenAI/Anthropic 双 SSE 分支）、`relay.py --stream`（`--no-organize` 时逐路流式；有汇总时各路缓冲后由 `stream_organize` 实时流式输出汇总稿，失败自动回落缓冲汇总）；`privacy.StreamRestorer` 处理跨 chunk 占位符
 8. ✅ 打分投票：`relay.py --vote`（仅 ≥2 路时启用，裁判模型按 1-10 打分并返回最优，评分表打到 stderr，裁判调用计费入 usage）
 9. ✅ 观测量化与反哺：usage 新增 `latency_ms/error/fallback_from` 字段、`--health` 成功率报表、`judge.health_adjusted()` 把成功率 <60% 且调用 ≥3 次的供应商降权
 
@@ -59,7 +59,6 @@
 ### 仍开放（按价值排序）
 - [ ] HTTP 服务的 SSE 流式与异步任务（当前 /ask 同步返回）
 - [ ] 投票支持加权融合（现在只选最优，不做加权拼接）
-- [ ] 流式接入汇总链路（当前 organizer 需完整文本）
 - [ ] Ollama 本地模型接入（评审未提及，待以上稳定后评估）
 - [ ] Web UI（9/9 一致后置）
 
@@ -75,3 +74,4 @@
 - 2026-11-09 | (本轮) | **生产安全收口**：日志取证确认 7 天内 1022 次 401 全为扫描器（`.env`/`.git/config` 探测）、无真实公网调用方 → 监听收敛 `0.0.0.0:80`→`127.0.0.1:80`，远程走 SSH 隧道；密钥升格 systemd `EnvironmentFile`(0600) 并轮换 bearer；修复 `usage.db` readonly（**WAL 需在目录建 `-wal`/`-shm`，而 app 目录 root:root 0755 不可写**）——建独立 `data/`(0750) 并用 `AI_ROUTER_*_DB` 指过去；`server_deploy.py` 发布/回滚时自动同步 `AI_ROUTER_EXPECT_VERSION`，避免静态期望值在新版本上线后误报漂移把好发布回滚掉 | 196 | Web UI、投票加权融合（全员一致后置）
 - 2026-11-09 | (本轮) | **交付后复核抓到两处真实缺陷**：①`mistral` 默认模型写的是 `mistral-large-latest`，但 Mistral 免费 Key 对它返回 403「not available in your subscription tier」，直接违反「只用免费模型」→ 改为 `open-mistral-nemo`；新增 `call_model.FREE_PLAN_MODELS`，把 Groq / Mistral / NVIDIA 三条**尚无 Key**线路的默认值钉在 2026-11-09 核验过的免费档白名单里，并加测试防止再次腐化（Groq 的 `llama-3.3-70b-versatile` 已于 8 月退出免费档）。同时修掉 `SKILL.md` 里仍写着失效别名 `openrouter/free` 的文档漂移。②线上以服务账号跑 `usage.py --health` 报 `unable to open database file`，根因是**独立 CLI 不加载 `.env`**，读不到 `AI_ROUTER_USAGE_DB` 而回落到 root 属主目录 → 系统性排查全部 scripts，给 `usage.py` / `privacy.py` 在模块级 `DB_PATH` 计算**之前**补 `load_env_file()`，并把 `judge.py` 的加载从 `main()` 提到模块顶层（否则 `CUSTOM_ROUTES` 同样读不到）。新增 `test_env_bootstrap.py`：临时目录复刻生产布局、子进程真实跑 CLI，回归锁死。另核实 GitHub Actions 最近 5 次 CI 全部 `success`，销掉「gh 未装查不到 CI」遗留项 | 201 | 三条免费线路仍缺 Key（Groq / Mistral / NVIDIA），需用户本人注册
 - 2026-11-17 | (本轮) | **交付后复核第二轮·计量完整性与超时治理**：①坐实并修复单元测试污染真实 `usage.db` —— `test_ask.py` 的 `ask.answer()` 经 `_record()` 把 mock 结果当真实调用写入生产计量库，累计 28 条幽灵 `openai/gpt-5.1`（tokens/latency 全 0 却计为成功），既违反「默认不用付费模型」的表象又污染健康度与成本报表；给相关测试类统一 patch `_record`，新增 `MeteringIsolationTests` 用临时 DB 断言 answer() 只写 `usage.DB_PATH`，全量测试前后真实库行数不再变化；清理已污染的 28 条（备份 `usage.db.bak-20261117`）。②修复无总预算的长请求 —— 实测一次调用 234 秒（重试/退避/空正文扩容/多跳降级各自独立计时复合而成），新增 `call_model.TOTAL_TIMEOUT_DEFAULT=150` + `AI_ROUTER_TOTAL_TIMEOUT`，`call_text()` 以 `time.monotonic()` 截止按剩余预算收缩每次网络 `timeout`，耗尽即停止降级并如实报错，设 0 关闭；新增 `TotalTimeoutBudgetTests` 3 项。版本 1.6.8→1.6.9。③上线后线上跑测试暴露 `test_health_check.CLITests` 脆弱性——systemd `EnvironmentFile` 注入 `AI_ROUTER_EXPECT_VERSION=1.6.9`，而 `health_check.evaluate()` 在 `env=None` 时读真实环境，覆盖了测试 CLI 传入的 1.6.3 期望而误判 drift；给 `CLITests`/`SmokeGateTests` 加 `_CleanExpectEnvTests.setUp` 清理 `AI_ROUTER_EXPECT_*`，模拟线上环境跑全量仍全绿（测试与部署环境解耦） | 205 | 三条免费线路仍缺 Key（Groq / Mistral / NVIDIA），需用户本人注册
+- 2026-12-15 | (本轮) | **流式接入汇总链路**：`relay.py --stream` 不再强制 `--no-organize`。无汇总时保持逐路流式；有汇总时各路仍缓冲（汇总需要完整文本），新增 `stream_organize()` 把 organizer 合并输出按 chunk 实时打印，经 `StreamRestorer` 分段还原跨 chunk 占位符（`--no-restore` 保持占位符原样），流开始前失败/空正文自动回落到原缓冲 `organize()`，输出中断则保留已打印片段不重复输出；流式汇总以 0 token + 延迟/错误计入 usage。抽出 `_organize_prompt()` 复用提示词构造，新增 `tests/test_relay.py` 7 项（含 CLI 端到端 mock）。版本 1.6.9→1.6.10；三处文档测试数 138（严重过期）→ 212 | 212 | 投票加权融合、服务端 SSE/异步、Ollama 接入、三条免费线路仍缺 Key

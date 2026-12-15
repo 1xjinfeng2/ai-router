@@ -5,7 +5,7 @@ description: 'Acts as a judge that classifies every incoming question by task ty
 description_zh: "把每个问题按任务类型自动分类，派发给当前最强的大模型（豆包/DeepSeek/Kimi/通义/智谱/混元/Gemini/GPT/Claude），并支持多模型对比与投票。"
 description_en: "Classify each question by task type and route it to the single best-fit model, with optional multi-model comparison and voting."
 category: productivity
-version: 1.6.9
+version: 1.6.10
 author: "小许 / Angela Yan"
 title: "AI 路由器 / AI Router"
 runtime: generic
@@ -286,8 +286,10 @@ Prefer the built-in paths instead of hand-rolling the loop:
 # score every answer with a judge model and return the winner (+ score table)
 python scripts/relay.py --prompt "..." --providers th-flash,doubao,th-glm --vote
 
-# stream a single answer live (needs --no-organize; cache is bypassed)
+# stream live: workers with --no-organize, or the organizer merge pass without it
+# (workers stay buffered when an organizer runs, then the merge output streams)
 python scripts/relay.py --prompt "..." --providers th-flash --no-organize --stream
+python scripts/relay.py --prompt "..." --providers th-flash,doubao --stream
 python scripts/call_model.py --provider doubao --prompt "..." --stream
 ```
 
@@ -498,7 +500,7 @@ that reboots mid-task should never ruin a real deliverable. It falls back to
 ## Verify Before Shipping
 
 ```bash
-python -m unittest discover -s tests -v   # 138 tests, stdlib only
+python -m unittest discover -s tests -v   # 212 tests, stdlib only
 python -m compileall -q scripts tests
 python scripts/package.py --check-only    # structure + secret scan
 ```
