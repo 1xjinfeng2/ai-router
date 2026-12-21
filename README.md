@@ -12,7 +12,7 @@
 - 🔑 **两个聚合平台驱动**：火山方舟 + 腾讯云 TokenHub，两个 Key 覆盖 180+ 模型，无需逐家申请官方 Key
 - 🪶 **零依赖**：调用脚本仅用 Python 标准库，无需 `pip install`
 - 🔍 **接入自检**：一条命令判断 Key 是否有效、站点/项目是否匹配、模型 ID 是否过期
-- 🗳️ **多模型对比 / 投票**：一键让多个模型同时回答并汇总；`--vote` 让裁判打分选最优
+- 🗳️ **多模型对比 / 投票**：一键让多个模型同时回答并汇总；`--vote` 让裁判打分选最优，`--vote-blend` 按分数加权融合
 - 📊 **费用与用量统计**：本地记录每次调用的 token 数与估算费用（CNY），相同请求可走缓存省额度
 - 🆓 **免费额度线路**：智谱 GLM-4.7-Flash、硅基流动、Groq、OpenRouter、Mistral、NVIDIA 全部接入，`--budget` 一键只用免费档
 - 🖼️ **图片理解**：`--image` 直接附本地图片（png/jpg/webp/gif/bmp），自动走视觉模型，无需单独上传接口
@@ -21,7 +21,7 @@
 - 🌐 **可部署成 HTTP 服务**：手机、别的电脑、公司系统都能借用服务器上的 Key，带 token 鉴权与限流
 - 🖥️ **可接自建模型**：服务器上的 vLLM / Ollama / one-api 网关作为 `custom` 供应商，走自己的 GPU
 - 🔄 **自动更新**：`update.py --check/--apply` 升级到新版，拉取后自动跑测试，失败即回滚到原提交，绝不把技能搞坏
-- 🧪 **212 项单测 + GitHub Actions CI**：脱敏往返、降级链、缓存、自我更新回滚、打包密钥扫描全覆盖
+- 🧪 **224 项单测 + GitHub Actions CI**：脱敏往返、降级链、缓存、自我更新回滚、打包密钥扫描全覆盖
 - 🔧 **易扩展**：加一个新供应商只需改几行配置
 
 ## 支持的供应商
@@ -401,7 +401,15 @@ python scripts/call_model.py --provider doubao --prompt "..." --stream
 
 # 投票：让裁判模型给每路回答打分，直接返回最高分那份（并打印评分表）
 python scripts/relay.py --prompt "解释什么是多模型路由" --providers th-flash,doubao,th-glm --vote
+
+# 投票 + 加权融合：按分数折算权重，让汇总稿向高分回答倾斜（而不是只取一份）
+python scripts/relay.py --prompt "解释什么是多模型路由" --providers th-flash,doubao,th-glm --vote-blend
+
+# 不加 --organize 时也支持：跳过额外调用，直接按权重拼接并标注 [provider · 分数/10 · 占比%]
+python scripts/relay.py --prompt "解释什么是多模型路由" --providers th-flash,doubao --vote-blend --no-organize
 ```
+
+`--vote-blend` 隐含 `--vote`：裁判的 1–10 分归一化为权重（没打分的回答按最低实得分兜底，越界分数截断到 0–10），汇总模型按权重融合各路内容；汇总失败或 `--no-organize` 时自动回落到确定性的加权拼接，不额外花钱也不丢结果。
 
 流式模式下隐私还原也不会漏：`privacy.StreamRestorer` 会把跨 chunk 被切断的 `<PII_PHO` + `NE_1>` 拼回完整占位符再替换，不会把半截占位符喷到屏幕上。
 
@@ -577,12 +585,12 @@ python scripts/ask.py --prompt "嗯" --dry-run        # 应看到 provider=custo
 ## 测试与 CI
 
 ```bash
-python -m unittest discover -s tests -v     # 212 项单测，全部标准库 unittest
+python -m unittest discover -s tests -v     # 224 项单测，全部标准库 unittest
 python -m compileall -q scripts tests       # 语法检查
 python scripts/package.py --check-only      # 打包前置校验 + 密钥扫描
 ```
 
-覆盖范围：脱敏↔还原往返（含跨 chunk 流式还原）、严格模式姓名/地址、TTL 过期、加密往返、错误分类、退避重试、跨模型降级、推理模型 token 扩容、缓存键敏感性、计量聚合、健康度统计、打包排除与密钥扫描误报。
+覆盖范围：脱敏↔还原往返（含跨 chunk 流式还原）、严格模式姓名/地址、TTL 过期、加密往返、错误分类、退避重试、跨模型降级、推理模型 token 扩容、缓存键敏感性、计量聚合、健康度统计、投票加权融合、打包排除与密钥扫描误报。
 
 CI：`.github/workflows/ci.yml` 在 Python 3.10 / 3.13 双版本跑「编译 + 单测 + 打包校验 + 脱敏冒烟」，任何一步失败即红。
 
@@ -624,7 +632,7 @@ ai-router/
 │   ├── update.py         # 自我更新：版本比对、脏工作区保护、拉取后测试、失败回滚
 │   ├── server.py         # HTTP 服务：/ask /route /health /providers /usage + 鉴权限流
 │   └── package.py        # 零依赖安全打包（排除密钥 / .git / 缓存 / 各类 .db）
-├── tests/                # 212 项标准库单测（无需任何依赖）
+├── tests/                # 224 项标准库单测（无需任何依赖）
 │   ├── test_privacy.py   # 脱敏↔还原、TTL、加密、流式还原
 │   ├── test_call_model.py# 错误分类、退避重试、跨模型降级、token 扩容
 │   ├── test_usage.py     # 计量聚合、缓存键、健康度、过期清理
@@ -634,7 +642,8 @@ ai-router/
 │   ├── test_registry.py  # 供应商表 / 路由 / 降级链的一致性校验
 │   ├── test_update.py    # 版本比对、脏工作区拦截、快进拉取、测试失败回滚
 │   ├── test_server.py    # HTTP 服务：鉴权、限流、路由、错误码映射
-│   └── test_custom.py    # 自建端点：环境解析、路由接入、请求构造
+│   ├── test_custom.py    # 自建端点：环境解析、路由接入、请求构造
+│   ├── test_relay.py     # 中转站：流式汇总、投票加权融合、CLI 端到端
 ├── .github/workflows/
 │   └── ci.yml            # Python 3.10/3.13：编译 + 单测 + 打包校验 + 脱敏冒烟
 └── references/

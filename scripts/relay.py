@@ -40,6 +40,9 @@ Usage
   # reuse a vault session (e.g. continue the same confidential thread)
   python relay.py --prompt "..." --session <sid>
 
+  # vote, then fuse every answer weighted by its score instead of picking one
+  python relay.py --prompt "..." --providers th-flash,doubao --vote --vote-blend
+
 No third-party dependencies: only the Python standard library.
 """
 import argparse
@@ -229,33 +232,120 @@ def vote(results, judge_provider, session, max_tokens, timeout=90,
     }, res
 
 
-def _organize_prompt(results):
+def _score_map(scores):
+    """Turn the judge's score list into {provider: 0..10 float}.
+
+    Why clamp: the rubric is 1-10, so a model slipping "90" or a typo like
+    "9/10" should not be able to hand one answer unbounded weight. Duplicate
+    names (a fallback answering under another label) keep the best score.
+    """
+    out = {}
+    for s in scores or []:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("provider") or "").strip()
+        if not name:
+            continue
+        try:
+            val = float(s.get("score"))
+        except (TypeError, ValueError):
+            continue
+        val = max(0.0, min(10.0, val))
+        if name not in out or val > out[name]:
+            out[name] = val
+    return out
+
+
+def vote_weights(results, scores):
+    """Attach normalised weights to each successful answer, best first.
+
+    Missing scores are floored to the lowest score the judge actually gave
+    (or 1.0 when it gave none) so an answer the judge forgot to list still
+    appears in the blend with a small share instead of vanishing. Stable
+    sort keeps fan-out order for ties, making the output deterministic.
+    """
+    ok = [r for r in results if r.get("text") is not None]
+    if not ok:
+        return []
+    smap = _score_map(scores)
+    observed = [smap[r["provider"]] for r in ok if r["provider"] in smap]
+    floor = min(observed) if observed else 1.0
+    rows = []
+    for idx, r in enumerate(ok):
+        rows.append((r, smap.get(r["provider"], floor), idx))
+    total = sum(sc for _, sc, _ in rows)
+    if total <= 0:
+        # Every answer scored 0 (or unparsable): equal weights beat dropping all.
+        shares = [1.0 / len(rows)] * len(rows)
+    else:
+        shares = [sc / total for _, sc, _ in rows]
+    ordered = sorted(zip(rows, shares), key=lambda x: (-x[0][1], x[0][2]))
+    return [{"provider": r["provider"], "text": r["text"], "score": sc,
+             "weight": w} for (r, sc, _), w in ordered]
+
+
+def weighted_blend(weighted):
+    """Deterministically concatenate scored answers in weight order.
+
+    This is the zero-extra-call fallback when the organizer is skipped or
+    fails: instead of dumping answers in fan-out order it reflects the
+    judge's ranking, labels each share and drops zero-weight entries.
+    """
+    if not weighted:
+        return ""
+    kept = [w for w in weighted if w.get("weight", 0) > 0] or list(weighted)
+    blocks = []
+    for w in kept:
+        pct = int(round(w["weight"] * 100))
+        blocks.append(
+            f"[{w['provider']} · {w['score']:g}/10 · {pct}%]\n{w['text']}")
+    return "\n\n".join(blocks)
+
+
+def _organize_prompt(results, weighted=None):
     """Build the organizer prompt shared by buffered and streaming paths.
 
     Kept in one place so the two code paths cannot drift and silently change
-    what the organizer sees.
+    what the organizer sees. `weighted` (vote_weights output) annotates each
+    source with its judge score/share and asks for a weighted merge — the
+    prompt is the only lever we have to make higher-scored answers dominate.
     """
+    wmap = {}
+    for w in weighted or []:
+        wmap.setdefault(w["provider"], (w["score"], w["weight"]))
     parts = []
     for i, r in enumerate(results, 1):
+        head = f"[来源{i} {r['provider']}"
+        if r["provider"] in wmap:
+            sc, wt = wmap[r["provider"]]
+            head += f" | 评审 {sc:g}/10 · 权重 {wt * 100:.0f}%"
+        head += "]"
         if r["text"] is None:
-            parts.append(f"[来源{i} {r['provider']}]（调用失败：{r['error']}）")
+            parts.append(f"{head}（调用失败：{r['error']}）")
         else:
-            parts.append(f"[来源{i} {r['provider']}]\n{r['text']}")
+            parts.append(f"{head}\n{r['text']}")
     body = "\n\n".join(parts)
+    guide = ""
+    if wmap:
+        guide = (
+            "\n\n评审已按准确性、完整性、可执行性、表达质量打分并折算权重："
+            "请以高分回复为主体，低分回复只用于补充遗漏或纠正错误，"
+            "同一观点只保留一次，不要输出权重标签。"
+        )
     return (
         "用户请求（已脱敏）：\n" + results[0]["sanitized_prompt"] + "\n\n"
-        "各路 AI 回复如下：\n" + body + "\n\n请按规则整理输出最终稿。"
+        "各路 AI 回复如下：\n" + body + "\n\n请按规则整理输出最终稿。" + guide
     )
 
 
 def organize(results, organizer, session, max_tokens, timeout=90,
-             use_cache=False, meter=True):
+             use_cache=False, meter=True, weighted=None):
     """Merge sanitized provider outputs into one polished answer.
 
     Returns (text, meta) where meta is the call_provider dict. On failure
     returns (None, meta) so the caller can fall back to raw concatenation.
     """
-    prompt = _organize_prompt(results)
+    prompt = _organize_prompt(results, weighted)
     res = call_provider(organizer, prompt, ORGANIZE_SYSTEM, max_tokens, timeout,
                         use_cache=use_cache, meter=meter, session_id=session,
                         allow_fallback=True)
@@ -407,6 +497,9 @@ def main():
                     help="stream answers live (needs --no-organize; ignores cache)")
     ap.add_argument("--vote", action="store_true",
                     help="score every answer with the judge model and return the best one")
+    ap.add_argument("--vote-blend", action="store_true",
+                    help="implies --vote: fuse all answers weighted by their scores "
+                         "instead of returning only the best one")
     args = ap.parse_args()
 
     # Optional retention sweep so usage.db cannot grow forever.
@@ -509,7 +602,7 @@ def main():
     # 3) decide: optional vote -> organizer -> concat
     merged = None
     streamed_final = False
-    if args.vote and len(ok) >= 2:
+    if (args.vote or args.vote_blend) and len(ok) >= 2:
         sys.stderr.write("[relay] vote: scoring each answer ...\n")
         decided, vote_meta = vote(results, args.organizer, session,
                                   max(args.max_tokens, 2048), args.timeout,
@@ -520,7 +613,6 @@ def main():
                                     fallback_from=vote_meta["fallback_from"],
                                     latency_ms=vote_meta["latency_ms"]))
         if decided:
-            merged = decided["text"]
             for s in decided["scores"]:
                 sys.stderr.write(f"[relay]   score {s.get('provider', '?'):<13} "
                                  f"{s.get('score', '?')}/10  {s.get('reason', '')}\n")
@@ -528,6 +620,38 @@ def main():
             sys.stderr.write(
                 f"[relay]   winner: {decided['best']}"
                 + (f" (mean {mean:.1f})" if mean is not None else "") + "\n")
+            if args.vote_blend:
+                # Weighted fusion: high-scoring answers dominate the result.
+                # With an organizer we feed scores into the prompt (one extra
+                # call, like the plain organize path); with --no-organize or
+                # an organizer failure we fall back to a deterministic,
+                # zero-cost weighted concatenation.
+                weighted = vote_weights(results, decided["scores"])
+                sys.stderr.write(
+                    "[relay]   blend weights: "
+                    + ", ".join(f"{w['provider']} {w['score']:g}/10 "
+                                f"({w['weight'] * 100:.0f}%)" for w in weighted)
+                    + "\n")
+                if args.no_organize:
+                    merged = weighted_blend(weighted)
+                else:
+                    merged, blend_meta = organize(
+                        results, args.organizer, session,
+                        max(args.max_tokens, 2048), args.timeout,
+                        use_cache=args.cache, meter=not args.no_meter,
+                        weighted=weighted)
+                    if merged is None:
+                        sys.stderr.write(
+                            "[relay] weighted organizer failed; using deterministic blend\n")
+                        merged = weighted_blend(weighted)
+                    elif not args.no_meter:
+                        run_records.append(_rec(
+                            blend_meta["provider"], blend_meta["model"],
+                            blend_meta["usage"],
+                            fallback_from=blend_meta["fallback_from"],
+                            latency_ms=blend_meta["latency_ms"]))
+            else:
+                merged = decided["text"]
 
     if merged is None and args.no_organize:
         merged = "\n\n".join(f"[{r['provider']}]\n{r['text']}" for r in ok)

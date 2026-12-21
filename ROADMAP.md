@@ -40,12 +40,12 @@
 4. ✅ 可选加密：`cryptography` + `AI_ROUTER_VAULT_PASSPHRASE` → PBKDF2(200k)+Fernet，`enc:v1:` 前缀，`--encrypt/--decrypt`；无依赖时优雅降级并明确提示
 
 ### Phase 2 · 质量保障（已完成 ✅）
-5. ✅ 单测：`tests/` 212 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、打包排除与密钥扫描
+5. ✅ 单测：`tests/` 224 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、投票加权融合、打包排除与密钥扫描
 6. ✅ GitHub Actions CI：Python 3.10 / 3.13 双版本（runner 固定 `ubuntu-24.04`），编译 + 单测 + `package.py --check-only` + 脱敏冒烟
 
 ### Phase 3 · 体验增强（已完成 ✅）
 7. ✅ 流式输出：`call_model.py --stream`（OpenAI/Anthropic 双 SSE 分支）、`relay.py --stream`（`--no-organize` 时逐路流式；有汇总时各路缓冲后由 `stream_organize` 实时流式输出汇总稿，失败自动回落缓冲汇总）；`privacy.StreamRestorer` 处理跨 chunk 占位符
-8. ✅ 打分投票：`relay.py --vote`（仅 ≥2 路时启用，裁判模型按 1-10 打分并返回最优，评分表打到 stderr，裁判调用计费入 usage）
+8. ✅ 打分投票：`relay.py --vote`（仅 ≥2 路时启用，裁判模型按 1-10 打分并返回最优，评分表打到 stderr，裁判调用计费入 usage）；`--vote-blend` 按归一化权重把评分回灌 organizer 提示词做加权融合，organizer 失败或 `--no-organize` 时回落到确定性的加权拼接（`[provider · 分数/10 · 占比%]`）
 9. ✅ 观测量化与反哺：usage 新增 `latency_ms/error/fallback_from` 字段、`--health` 成功率报表、`judge.health_adjusted()` 把成功率 <60% 且调用 ≥3 次的供应商降权
 
 ### Phase 4 · 自动化（已完成 ✅）
@@ -58,7 +58,6 @@
 
 ### 仍开放（按价值排序）
 - [ ] HTTP 服务的 SSE 流式与异步任务（当前 /ask 同步返回）
-- [ ] 投票支持加权融合（现在只选最优，不做加权拼接）
 - [ ] Ollama 本地模型接入（评审未提及，待以上稳定后评估）
 - [ ] Web UI（9/9 一致后置）
 

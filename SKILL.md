@@ -5,7 +5,7 @@ description: 'Acts as a judge that classifies every incoming question by task ty
 description_zh: "把每个问题按任务类型自动分类，派发给当前最强的大模型（豆包/DeepSeek/Kimi/通义/智谱/混元/Gemini/GPT/Claude），并支持多模型对比与投票。"
 description_en: "Classify each question by task type and route it to the single best-fit model, with optional multi-model comparison and voting."
 category: productivity
-version: 1.6.10
+version: 1.6.11
 author: "小许 / Angela Yan"
 title: "AI 路由器 / AI Router"
 runtime: generic
@@ -286,12 +286,22 @@ Prefer the built-in paths instead of hand-rolling the loop:
 # score every answer with a judge model and return the winner (+ score table)
 python scripts/relay.py --prompt "..." --providers th-flash,doubao,th-glm --vote
 
+# vote, then fuse every answer weighted by its score instead of picking one
+python scripts/relay.py --prompt "..." --providers th-flash,doubao,th-glm --vote --vote-blend
+
 # stream live: workers with --no-organize, or the organizer merge pass without it
 # (workers stay buffered when an organizer runs, then the merge output streams)
 python scripts/relay.py --prompt "..." --providers th-flash --no-organize --stream
 python scripts/relay.py --prompt "..." --providers th-flash,doubao --stream
 python scripts/call_model.py --provider doubao --prompt "..." --stream
 ```
+
+`--vote-blend` implies `--vote`: the judge's 1–10 scores become normalised
+weights (unscored answers are floored to the lowest real score, out-of-range
+scores are clamped), then the organizer merges the candidates with those
+weights in the prompt so high-scoring answers dominate. Organizer failures
+(or `--no-organize`) fall back to a deterministic, zero-cost weighted
+concatenation labelled `[provider · score/10 · share%]`.
 
 ## Reliability: Retry & Cross-Model Fallback
 
@@ -482,14 +492,14 @@ that reboots mid-task should never ruin a real deliverable. It falls back to
 - `scripts/check_provider.py` — provider diagnostics and available-model discovery (`--scan`)
 - `scripts/env_loader.py` — stdlib-only `.env` loader (zero dependencies)
 - `scripts/privacy.py` — local PII vault: redact / restore / TTL / optional encryption / stream restore
-- `scripts/relay.py` — privacy relay orchestrator: redact → fan-out → organize or vote → restore
+- `scripts/relay.py` — privacy relay orchestrator: redact → fan-out → organize or vote (with `--vote-blend` weighted fusion) → restore
 - `scripts/usage.py` — local usage metering + response cache + provider health report (`--report`, `--health`, `--expire`); DB location overridable via `AI_ROUTER_USAGE_DB`
 - `scripts/update.py` — self-update from the git remote: version compare, dirty-tree guard, pull + test gate, deploy smoke test, auto rollback (`--check` / `--apply` / `--smoke-url`)
 - `scripts/health_check.py` — deployment drift detection (config hash + expectations), shared by server, update.py and deploy scripts
 - `scripts/server_deploy.py` — on-server release: snapshot → unpack → restart → smoke → auto rollback
 - `scripts/free_lines.py` — free-tier governance: soft-limit cooldown (429 / 1302 / 1305), OpenRouter `:free` runtime discovery with last-good cache, reasoning-only detection. `python scripts/free_lines.py --discover` refreshes the free-model snapshot
 - `scripts/server.py` — HTTP service: `/ask`, `/route`, `/health`, `/providers`, `/usage`, bearer auth, rate limit
-- `tests/` — 138 stdlib `unittest` cases (privacy, retry/fallback, cache, routing, auto mode, self-update, HTTP server, custom endpoint, packaging)
+- `tests/` — 224 stdlib `unittest` cases (privacy, retry/fallback, cache, routing, auto mode, self-update, HTTP server, custom endpoint, relay voting/blending, packaging)
 - `.github/workflows/ci.yml` — CI: compile + unit tests + packaging guard on Python 3.10/3.13 (runner pinned to ubuntu-24.04)
 - `references/models.md` — full provider list, endpoints, model catalogs, capability tags, Ark/TokenHub onboarding notes, verification status
 - `references/free-tier.md` — 免费额度领取清单：额度、限速、环境变量、不接入的理由（GitHub Models 已下线等）
@@ -500,7 +510,7 @@ that reboots mid-task should never ruin a real deliverable. It falls back to
 ## Verify Before Shipping
 
 ```bash
-python -m unittest discover -s tests -v   # 212 tests, stdlib only
+python -m unittest discover -s tests -v   # 224 tests, stdlib only
 python -m compileall -q scripts tests
 python scripts/package.py --check-only    # structure + secret scan
 ```
