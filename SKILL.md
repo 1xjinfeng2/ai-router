@@ -5,7 +5,7 @@ description: 'Acts as a judge that classifies every incoming question by task ty
 description_zh: "把每个问题按任务类型自动分类，派发给当前最强的大模型（豆包/DeepSeek/Kimi/通义/智谱/混元/Gemini/GPT/Claude），并支持多模型对比与投票。"
 description_en: "Classify each question by task type and route it to the single best-fit model, with optional multi-model comparison and voting."
 category: productivity
-version: 1.6.11
+version: 1.6.12
 author: "小许 / Angela Yan"
 title: "AI 路由器 / AI Router"
 runtime: generic
@@ -468,9 +468,17 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"prompt":"写条通知"}' localhost:
   the file is local.
 - Client mode: set `AI_ROUTER_SERVER` + `AI_ROUTER_SERVER_TOKEN` and `ask.py`
   forwards to that server instead of using local keys.
+- SSE streaming: `POST /ask` with `{"prompt": "...", "stream": true}` returns
+  `text/event-stream` with `meta` (route/provider/model) → `delta` (`{"text"}`)
+  → `done` (latency), or `error` if upstream dies mid-stream. Falls back to a
+  backup provider before the first chunk exactly like the buffered path; if
+  every candidate fails before any text, it returns a normal JSON 502/503.
+  Images are not supported with `stream` (400). Token usage is not reported by
+  SSE upstreams, so these calls are metered with 0 tokens plus latency.
 - systemd / nginx / docker recipes and the security checklist:
   `references/deploy.md`.
-- Known limit: `/ask` is synchronous and there is no SSE streaming yet.
+- Known limit: `/ask` still has no async job queue (long calls hold the request
+  open; streaming makes them tolerable but not resumable).
 
 ## Self-hosted Models / 自建模型服务
 
@@ -499,7 +507,7 @@ that reboots mid-task should never ruin a real deliverable. It falls back to
 - `scripts/server_deploy.py` — on-server release: snapshot → unpack → restart → smoke → auto rollback
 - `scripts/free_lines.py` — free-tier governance: soft-limit cooldown (429 / 1302 / 1305), OpenRouter `:free` runtime discovery with last-good cache, reasoning-only detection. `python scripts/free_lines.py --discover` refreshes the free-model snapshot
 - `scripts/server.py` — HTTP service: `/ask`, `/route`, `/health`, `/providers`, `/usage`, bearer auth, rate limit
-- `tests/` — 224 stdlib `unittest` cases (privacy, retry/fallback, cache, routing, auto mode, self-update, HTTP server, custom endpoint, relay voting/blending, packaging)
+- `tests/` — 231 stdlib `unittest` cases (privacy, retry/fallback, cache, routing, auto mode, self-update, HTTP server (incl. SSE streaming), custom endpoint, relay voting/blending, packaging)
 - `.github/workflows/ci.yml` — CI: compile + unit tests + packaging guard on Python 3.10/3.13 (runner pinned to ubuntu-24.04)
 - `references/models.md` — full provider list, endpoints, model catalogs, capability tags, Ark/TokenHub onboarding notes, verification status
 - `references/free-tier.md` — 免费额度领取清单：额度、限速、环境变量、不接入的理由（GitHub Models 已下线等）
@@ -510,7 +518,7 @@ that reboots mid-task should never ruin a real deliverable. It falls back to
 ## Verify Before Shipping
 
 ```bash
-python -m unittest discover -s tests -v   # 224 tests, stdlib only
+python -m unittest discover -s tests -v   # 231 tests, stdlib only
 python -m compileall -q scripts tests
 python scripts/package.py --check-only    # structure + secret scan
 ```

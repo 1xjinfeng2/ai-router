@@ -94,6 +94,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(code, 401)
         self.assertIn("token", body["error"])
 
+    def test_rejected_post_with_large_body_still_reads_401(self):
+        """A 401 must survive unread request bytes (Windows RST regression)."""
+        code, body = call(self.base, "/ask",
+                          {"prompt": "x" * 200000, "padding": "y" * 2000})
+        self.assertEqual(code, 401)
+        self.assertIn("token", body["error"])
+
     def test_wrong_token_rejected(self):
         code, _ = call(self.base, "/ask", {"prompt": "hi"}, token="nope")
         self.assertEqual(code, 401)
@@ -178,6 +185,143 @@ class ServerTests(unittest.TestCase):
         names = {p["name"] for p in body["providers"]}
         self.assertIn("doubao", names)
         self.assertIn("custom", names)
+
+
+def call_sse(base, payload, token="t0ken"):
+    """POST /ask with stream=true; return (status, content-type, events)."""
+    req = urllib.request.Request(
+        base + "/ask", data=json.dumps(payload).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        ctype = r.headers.get("Content-Type", "")
+        raw = r.read().decode("utf-8")
+    events = []
+    for block in raw.split("\n\n"):
+        if not block.strip():
+            continue
+        ev, data = None, None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                ev = line[6:].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[5:].strip())
+        events.append((ev, data))
+    return 200, ctype, events
+
+
+class StreamTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd, cls.base = start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_sse_emits_meta_deltas_and_done(self):
+        route = ("chinese", "test", ["doubao", "th-flash"])
+        chunks = ["你", "好", "！"]
+        recorded = {}
+        with mock.patch.object(ask, "route", return_value=route), \
+                mock.patch.object(srv.judge, "default_model", return_value="m1"), \
+                mock.patch.object(srv.call_model, "is_configured", return_value=True), \
+                mock.patch.object(srv.call_model, "stream_text",
+                                  return_value=iter(chunks)) as st, \
+                mock.patch.object(ask, "_record",
+                                  side_effect=lambda *a: recorded.update(args=a)):
+            code, ctype, events = call_sse(
+                self.base, {"prompt": "写句话", "stream": True, "max_tokens": 64})
+        self.assertEqual(code, 200)
+        self.assertIn("text/event-stream", ctype)
+        names = [e[0] for e in events]
+        self.assertEqual(names, ["meta", "delta", "delta", "delta", "done"])
+        self.assertEqual(events[0][1]["provider"], "doubao")
+        self.assertEqual("".join(d["text"] for e, d in events if e == "delta"), "你好！")
+        self.assertEqual(events[-1][1]["provider"], "doubao")
+        self.assertIn("latency_ms", events[-1][1])
+        self.assertEqual(st.call_args.args[0], "doubao")
+        self.assertEqual(st.call_args.kwargs["max_tokens"], 64)
+        self.assertEqual(recorded["args"][0], "doubao")
+        self.assertIsNone(recorded["args"][2]["error"])
+
+    def test_sse_falls_back_before_first_chunk(self):
+        route = ("chinese", "test", ["doubao", "th-flash"])
+
+        def fake_stream(provider, *a, **kw):
+            if provider == "doubao":
+                raise RuntimeError("boom")
+            return iter(["备", "份"])
+
+        recorded = {}
+        with mock.patch.object(ask, "route", return_value=route), \
+                mock.patch.object(srv.judge, "default_model", return_value="m1"), \
+                mock.patch.object(srv.call_model, "is_configured", return_value=True), \
+                mock.patch.object(srv.call_model, "FALLBACK_CHAINS",
+                                  {"doubao": ["ark-deepseek"]}), \
+                mock.patch.object(srv.call_model, "stream_text",
+                                  side_effect=fake_stream), \
+                mock.patch.object(ask, "_record",
+                                  side_effect=lambda *a: recorded.update(args=a)):
+            code, _, events = call_sse(self.base, {"prompt": "你好", "stream": True})
+        self.assertEqual(code, 200)
+        meta = events[0][1]
+        self.assertEqual(meta["provider"], "ark-deepseek")
+        self.assertEqual(meta["requested_provider"], "doubao")
+        self.assertEqual(meta["fallback_from"], "doubao")
+        text = "".join(d["text"] for e, d in events if e == "delta")
+        self.assertEqual(text, "备份")
+        self.assertEqual(recorded["args"][2]["provider"], "ark-deepseek")
+
+    def test_sse_failure_before_first_chunk_is_json_502(self):
+        route = ("chinese", "test", ["doubao"])
+        with mock.patch.object(ask, "route", return_value=route), \
+                mock.patch.object(srv.call_model, "is_configured", return_value=True), \
+                mock.patch.object(srv.call_model, "stream_text",
+                                  side_effect=RuntimeError("boom")), \
+                mock.patch.object(ask, "_record"):
+            code, body = call(self.base, "/ask",
+                              {"prompt": "你好", "stream": True}, token="t0ken")
+        self.assertEqual(code, 502)
+        self.assertIn("boom", body["error"])
+
+    def test_sse_midstream_error_emits_error_event(self):
+        route = ("chinese", "test", ["doubao"])
+
+        def broken():
+            yield "开头"
+            raise RuntimeError("upstream died")
+
+        recorded = {}
+        with mock.patch.object(ask, "route", return_value=route), \
+                mock.patch.object(srv.judge, "default_model", return_value="m1"), \
+                mock.patch.object(srv.call_model, "is_configured", return_value=True), \
+                mock.patch.object(srv.call_model, "stream_text",
+                                  return_value=broken()), \
+                mock.patch.object(ask, "_record",
+                                  side_effect=lambda *a: recorded.update(args=a)):
+            code, _, events = call_sse(self.base, {"prompt": "你好", "stream": True})
+        self.assertEqual(code, 200)
+        self.assertEqual([e[0] for e in events], ["meta", "delta", "error"])
+        self.assertIn("upstream died", events[-1][1]["error"])
+        self.assertIn("upstream died", recorded["args"][2]["error"])
+
+    def test_sse_rejects_images(self):
+        code, body = call(self.base, "/ask",
+                          {"prompt": "看图", "stream": True,
+                           "images": ["data:image/png;base64,iVBORw0KGgo="]},
+                          token="t0ken")
+        self.assertEqual(code, 400)
+        self.assertIn("streaming does not support images", body["error"])
+
+    def test_sse_without_any_provider_is_503(self):
+        with mock.patch.object(ask, "route", return_value=("chinese", "test", [])), \
+                mock.patch.object(ask, "_record"):
+            code, body = call(self.base, "/ask",
+                              {"prompt": "你好", "stream": True}, token="t0ken")
+        self.assertEqual(code, 503)
+        self.assertIn("no provider", body["error"])
 
 
 class LimitTests(unittest.TestCase):

@@ -40,7 +40,7 @@
 4. ✅ 可选加密：`cryptography` + `AI_ROUTER_VAULT_PASSPHRASE` → PBKDF2(200k)+Fernet，`enc:v1:` 前缀，`--encrypt/--decrypt`；无依赖时优雅降级并明确提示
 
 ### Phase 2 · 质量保障（已完成 ✅）
-5. ✅ 单测：`tests/` 224 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、投票加权融合、打包排除与密钥扫描
+5. ✅ 单测：`tests/` 231 项标准库 unittest，覆盖脱敏↔还原（含跨 chunk 流式还原）、TTL、加密往返、错误分类、退避重试、跨模型降级、token 扩容、缓存键敏感性、计量聚合、健康度、投票加权融合、服务端 SSE 流式、打包排除与密钥扫描
 6. ✅ GitHub Actions CI：Python 3.10 / 3.13 双版本（runner 固定 `ubuntu-24.04`），编译 + 单测 + `package.py --check-only` + 脱敏冒烟
 
 ### Phase 3 · 体验增强（已完成 ✅）
@@ -55,9 +55,10 @@
 12. ✅ HTTP 服务：`scripts/server.py` 提供 `/ask` `/route` `/health` `/providers` `/usage`，bearer 鉴权（非回环无 token 拒绝启动）、按 IP 限流、体积上限、提示词不入日志；客户端设 `AI_ROUTER_SERVER` 即改为远端调用
 13. ✅ 自建模型服务：`--provider custom` 接 vLLM / Ollama / one-api 网关，端点与模型由环境变量给定，`AI_ROUTER_CUSTOM_ROUTES` 控制它接哪些任务（默认仅 `cheap`），失败降级 `th-flash → doubao`；部署手册见 `references/deploy.md`
 14. ✅ 加密引导：首次真正落库 PII 时在 stderr 打一行可照抄的开启命令（未装 `cryptography` 时先提示安装），随后在库旁写 `<vault>.enc-hint` 标记不再重复；`--guide` 随时重看，`AI_ROUTER_NO_TIPS=1` 静音。刻意不做 TTY 判断——主要调用方是 agent，捕获到的 stderr 正是把这行送到人眼前的方式
+15. ✅ 服务端 SSE 流式：`POST /ask` 支持 `"stream": true`，返回 `meta / delta / done / error` 事件；首字前失败仍走降级链或回落 JSON 502/503，首字后中断发 `error` 事件并保留已输出片段；`images` 与 `stream` 互斥（400）；流式调用按 0 token + 真实延迟计量
 
 ### 仍开放（按价值排序）
-- [ ] HTTP 服务的 SSE 流式与异步任务（当前 /ask 同步返回）
+- [ ] HTTP 服务的异步任务队列（当前 /ask 同步占用连接，流式已可用但不可恢复）
 - [ ] Ollama 本地模型接入（评审未提及，待以上稳定后评估）
 - [ ] Web UI（9/9 一致后置）
 

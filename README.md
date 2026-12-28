@@ -21,7 +21,7 @@
 - 🌐 **可部署成 HTTP 服务**：手机、别的电脑、公司系统都能借用服务器上的 Key，带 token 鉴权与限流
 - 🖥️ **可接自建模型**：服务器上的 vLLM / Ollama / one-api 网关作为 `custom` 供应商，走自己的 GPU
 - 🔄 **自动更新**：`update.py --check/--apply` 升级到新版，拉取后自动跑测试，失败即回滚到原提交，绝不把技能搞坏
-- 🧪 **224 项单测 + GitHub Actions CI**：脱敏往返、降级链、缓存、自我更新回滚、打包密钥扫描全覆盖
+- 🧪 **231 项单测 + GitHub Actions CI**：脱敏往返、降级链、缓存、自我更新回滚、打包密钥扫描全覆盖
 - 🔧 **易扩展**：加一个新供应商只需改几行配置
 
 ## 支持的供应商
@@ -547,6 +547,22 @@ curl -s -X POST http://your-server:8787/ask \
 | `GET /usage?days=7` | 调用次数与费用汇总 | 是 |
 | `POST /route` | 只给路由结论，不调用（免费） | 是 |
 | `POST /ask` | 路由 + 调用 + 返回答案 | 是 |
+| `POST /ask`（`"stream": true`） | 同上，但以 SSE 流式返回 `meta` / `delta` / `done` | 是 |
+
+**SSE 流式**：给请求体加 `"stream": true`，服务端返回 `text/event-stream`：
+
+```bash
+curl -N -s -X POST http://your-server:8787/ask \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"prompt":"写一段产品介绍","stream":true}'
+
+# event: meta   {"task_type":"chinese","provider":"doubao","model":"...", ...}
+# event: delta  {"text":"产"}
+# event: delta  {"text":"品"}
+# event: done   {"provider":"doubao","model":"...","latency_ms":1234, ...}
+```
+
+服务端在收到第一段正文前不发响应头——所以首字之前上游失败会照常沿降级链换备用模型；若全部候选都失败，返回普通 JSON 502/503（不会用半截 SSE 糊弄客户端）。流开始后上游中断则发一个 `error` 事件并保留已输出片段。`stream` 暂不支持 `images`（返回 400）；SSE 上游不回报 token，调用以 0 token + 真实延迟计量。
 
 **只让本机借用服务器**（本机不存任何厂商 Key）：
 
@@ -585,12 +601,12 @@ python scripts/ask.py --prompt "嗯" --dry-run        # 应看到 provider=custo
 ## 测试与 CI
 
 ```bash
-python -m unittest discover -s tests -v     # 224 项单测，全部标准库 unittest
+python -m unittest discover -s tests -v     # 231 项单测，全部标准库 unittest
 python -m compileall -q scripts tests       # 语法检查
 python scripts/package.py --check-only      # 打包前置校验 + 密钥扫描
 ```
 
-覆盖范围：脱敏↔还原往返（含跨 chunk 流式还原）、严格模式姓名/地址、TTL 过期、加密往返、错误分类、退避重试、跨模型降级、推理模型 token 扩容、缓存键敏感性、计量聚合、健康度统计、投票加权融合、打包排除与密钥扫描误报。
+覆盖范围：脱敏↔还原往返（含跨 chunk 流式还原）、严格模式姓名/地址、TTL 过期、加密往返、错误分类、退避重试、跨模型降级、推理模型 token 扩容、缓存键敏感性、计量聚合、健康度统计、投票加权融合、服务端 SSE 流式、打包排除与密钥扫描误报。
 
 CI：`.github/workflows/ci.yml` 在 Python 3.10 / 3.13 双版本跑「编译 + 单测 + 打包校验 + 脱敏冒烟」，任何一步失败即红。
 
@@ -632,7 +648,7 @@ ai-router/
 │   ├── update.py         # 自我更新：版本比对、脏工作区保护、拉取后测试、失败回滚
 │   ├── server.py         # HTTP 服务：/ask /route /health /providers /usage + 鉴权限流
 │   └── package.py        # 零依赖安全打包（排除密钥 / .git / 缓存 / 各类 .db）
-├── tests/                # 224 项标准库单测（无需任何依赖）
+├── tests/                # 231 项标准库单测（无需任何依赖）
 │   ├── test_privacy.py   # 脱敏↔还原、TTL、加密、流式还原
 │   ├── test_call_model.py# 错误分类、退避重试、跨模型降级、token 扩容
 │   ├── test_usage.py     # 计量聚合、缓存键、健康度、过期清理
@@ -641,7 +657,7 @@ ai-router/
 │   ├── test_package.py   # 打包排除与密钥扫描
 │   ├── test_registry.py  # 供应商表 / 路由 / 降级链的一致性校验
 │   ├── test_update.py    # 版本比对、脏工作区拦截、快进拉取、测试失败回滚
-│   ├── test_server.py    # HTTP 服务：鉴权、限流、路由、错误码映射
+│   ├── test_server.py    # HTTP 服务：鉴权、限流、路由、SSE 流式、错误码映射
 │   ├── test_custom.py    # 自建端点：环境解析、路由接入、请求构造
 │   ├── test_relay.py     # 中转站：流式汇总、投票加权融合、CLI 端到端
 ├── .github/workflows/

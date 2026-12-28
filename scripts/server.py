@@ -17,6 +17,13 @@ Endpoints
     GET  /usage?days=7        local metering summary
     POST /route               {"prompt": ...} -> routing decision, calls nothing
     POST /ask                 {"prompt": ...} -> {"text", "provider", "model", ...}
+    POST /ask {"stream": true} -> text/event-stream: meta / delta / done / error
+
+Why SSE instead of only JSON: a phone or web page reading a long answer should
+see tokens as they arrive rather than waiting for the whole reply (or timing
+out on a slow proxy). Headers are only sent once the first chunk exists, so a
+provider that fails before producing text still falls back (or returns a
+normal JSON error) exactly like the buffered endpoint.
 
 Safety defaults
   * refuses to start on a non-loopback address without a token
@@ -155,12 +162,32 @@ class Handler(BaseHTTPRequestHandler):
             given = (self.headers.get("X-API-Key") or "").strip()
         return bool(given) and hmac.compare_digest(given, token)
 
+    def _discard_body(self):
+        """Drain an unread POST body before rejecting the request.
+
+        Why: if the server answers 401/404 without reading Content-Length
+        bytes, closing the socket with data still in the receive buffer sends
+        TCP RST on Windows, which can discard the response the client has not
+        read yet (seen as ConnectionAbortedError). Reading a bounded body first
+        keeps the reply intact and the keep-alive connection sane.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if 0 < length <= MAX_BODY_IMAGES:
+            self.rfile.read(length)
+        elif length:
+            self.close_connection = True
+
     def _guard(self):
         """Auth + rate limit. Returns True when the request may proceed."""
         if not self._auth_ok():
+            self._discard_body()
             self._send(401, {"error": "missing or invalid bearer token"})
             return False
         if not self.server.limiter.allow(self._client()):
+            self._discard_body()
             self._send(429, {"error": f"rate limit: {self.server.limiter.per_minute}/min"})
             return False
         return True
@@ -173,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         limit = limit or MAX_BODY
         if length > limit:
+            # Body stays unread; ask the client to drop the connection instead
+            # of risking a RST on top of the 413 (see _discard_body).
+            self.close_connection = True
             self._send(413, {"error": f"body too large (max {limit} bytes)"})
             return None
         raw = self.rfile.read(length) if length else b""
@@ -185,6 +215,138 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "JSON body must be an object"})
             return None
         return data
+
+    # ---- SSE streaming --------------------------------------------------
+    def _sse_send(self, event, payload):
+        """Write one Server-Sent Event block and flush it immediately."""
+        data = json.dumps(payload, ensure_ascii=False)
+        self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def _ask_stream(self, data, prompt, images):
+        """Stream a routed answer as text/event-stream (POST /ask, stream=true)."""
+        if images:
+            # Vision upstreams in stream_text have no image parameter; silently
+            # returning JSON would break clients expecting SSE, so say so.
+            self._send(400, {"error": "streaming does not support images; "
+                                      "omit 'stream' or 'images'"})
+            return
+        task_override = data.get("task") or None
+        try:
+            task_type, reason, ranked = ask.route(
+                prompt, bool(data.get("use_llm")), data.get("judge_provider"),
+                task_override, bool(data.get("budget")))
+        except Exception as e:  # noqa: BLE001 - never leak a stack trace
+            sys.stderr.write(f"[server] unexpected error: {e!r}\n")
+            self._send(500, {"error": f"internal error: {type(e).__name__}"})
+            return
+        chosen = data.get("provider") or (ranked[0] if ranked else None)
+        if not chosen:
+            self._send(503, {"error": "no provider has an API key configured. "
+                                      "Fill .env (see .env.example).",
+                             "upstream_status": None, "task_type": None})
+            return
+        model = data.get("model") or judge.default_model(chosen)
+
+        # Same fallback semantics as call_text: explicit provider still fails
+        # over unless no_fallback, but backups never rely on skipped lines.
+        chain = [chosen]
+        if not data.get("no_fallback"):
+            skip = call_model.skipped_providers()
+            for p in call_model.FALLBACK_CHAINS.get(chosen, []):
+                if p not in chain and p not in skip and call_model.is_configured(p):
+                    chain.append(p)
+
+        started = time.time()
+        gen = None
+        first = None
+        used_provider, used_model = chosen, model
+        last_err, last_status = "no provider answered", None
+        configured_tried = 0
+        for prov in chain:
+            if prov not in call_model.PROVIDERS or not call_model.is_configured(prov):
+                continue
+            configured_tried += 1
+            prov_model = model if prov == chosen else judge.default_model(prov)
+            try:
+                g = call_model.stream_text(
+                    prov, prompt, system=data.get("system"),
+                    temperature=data.get("temperature"),
+                    max_tokens=int(data.get("max_tokens") or 2048),
+                    timeout=int(data.get("timeout") or 90), model=prov_model)
+                chunk = next(g, None)
+            except Exception as e:  # noqa: BLE001 - classify below
+                last_err = f"{type(e).__name__}: {e}"
+                last_status = getattr(e, "code", None)
+                continue
+            if chunk is None:
+                # Empty stream (e.g. reasoning-only model): try the backup.
+                last_err = f"{prov}: streamed empty body"
+                last_status = None
+                continue
+            gen, first, used_provider, used_model = g, chunk, prov, prov_model
+            break
+
+        if gen is None:
+            self._send(502 if configured_tried else 503,
+                       {"error": last_err, "upstream_status": last_status,
+                        "task_type": None})
+            return
+        # From here on headers are committed. Connection: close is deliberate:
+        # no Content-Length exists for an open-ended stream, so the client must
+        # read until EOF rather than expecting another response on this socket.
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        # nginx buffers proxied responses by default; ask it not to.
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._cors()
+        self.end_headers()
+
+        stream_err = None
+        try:
+            self._sse_send("meta", {
+                "task_type": task_type, "reason": reason,
+                "provider": used_provider, "model": used_model,
+                "requested_provider": chosen,
+                "fallback_from": chosen if used_provider != chosen else None,
+            })
+            self._sse_send("delta", {"text": first})
+            for chunk in gen:
+                self._sse_send("delta", {"text": chunk})
+            latency_ms = int((time.time() - started) * 1000)
+            self._sse_send("done", {
+                "provider": used_provider, "model": used_model,
+                "task_type": task_type, "latency_ms": latency_ms,
+                "fallback_from": chosen if used_provider != chosen else None,
+            })
+        except (BrokenPipeError, ConnectionResetError):
+            stream_err = "client disconnected mid-stream"
+        except Exception as e:  # noqa: BLE001 - upstream died after first chunk
+            stream_err = f"stream interrupted: {type(e).__name__}: {e}"
+            try:
+                self._sse_send("error", {"error": stream_err,
+                                         "provider": used_provider,
+                                         "task_type": task_type})
+            except OSError:
+                pass
+        finally:
+            try:
+                gen.close()
+            except Exception:  # noqa: BLE001
+                pass
+        latency_ms = int((time.time() - started) * 1000)
+        # SSE carries no token usage, so record 0 tokens like relay does; the
+        # latency and error still feed health_adjusted().
+        ask._record(chosen, model, {
+            "provider": used_provider, "model": used_model, "usage": {},
+            "error": stream_err,
+            "fallback_from": chosen if used_provider != chosen else None,
+        }, latency_ms)
+        return
 
     # ---- routes ---------------------------------------------------------
     def do_OPTIONS(self):  # noqa: N802
@@ -264,6 +426,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path not in ("/ask", "/route"):
+            self._discard_body()
             self._send(404, {"error": f"unknown path {path}"})
             return
         if not self._guard():
@@ -319,6 +482,10 @@ class Handler(BaseHTTPRequestHandler):
                     "ranked_providers": ranked,
                     "configured_providers": sorted(judge.configured_providers()),
                 })
+                return
+
+            if path == "/ask" and data.get("stream"):
+                self._ask_stream(data, prompt, images)
                 return
 
             res = ask.answer(
